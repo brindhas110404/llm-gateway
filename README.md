@@ -10,7 +10,7 @@ Apps that call AI models directly break when their one provider has a bad minute
 
 *Recorded live on 2026-12-22: one Smart Assistant prompt in SmartAI (right) arrives as two gateway requests (left), the plan and then the answer, both served by Gemini Flash-Lite.*
 
-> Runs on Render's free plan with Upstash Redis. A GitHub Actions job pings it every 10 minutes so it rarely sleeps; if it has slept, the first request takes up to a minute while it wakes, and SmartAI calls Gemini directly instead of waiting.
+> Runs on Render's free plan with Upstash Redis. UptimeRobot pings it every 5 minutes so it stays awake (see [Keeping it awake](#keeping-it-awake)); if it does sleep, SmartAI calls Gemini directly instead of waiting.
 
 ## What it does
 
@@ -136,13 +136,26 @@ GATEWAY_CONFIG=providers-demo.yaml uvicorn app.main:app_factory --factory --port
 
 Send a few requests and watch `/dashboard`: Flash-Lite fails, its breaker opens after three failures, and the next provider answers. In a run on 2026-12-21 with real keys, Gemini Flash was also overloaded (503) at that moment, and Groq answered in 323 ms, so the request still succeeded.
 
+## Keeping it awake
+
+Render's free plan puts a service to sleep after 15 minutes without traffic, and waking it takes about 50 seconds. Handling that took four rounds, each fixing what the last one missed.
+
+| Stage | What we had | What went wrong | What we added |
+|---|---|---|---|
+| 1. First deploy | The gateway on Render's free plan | After a quiet spell, the first SmartAI request waited for the wake-up | SmartAI gives up on the gateway after 8 s (stream start) or 15 s (full answer) and calls Gemini directly |
+| 2. Keep-awake ping | A GitHub Actions job calling `/healthz` every 10 minutes | GitHub runs scheduled jobs late or skips them when busy, so the gateway still slept. One Smart Assistant "hey" took about 30 seconds: the plan waited 15 s, then the answer waited again | Kept as a backup, and fixed properly in stage 3 |
+| 3. Faster recovery | Stages 1 and 2 | Every step of a request waited the full time on its own, and the gateway waited 30 s for a provider that hung | **UptimeRobot** pings `/healthz` every 5 minutes (GitHub Actions stays as a backup). SmartAI now waits at most **5 s for a plan**, and after a timeout **skips the gateway for a minute** while it wakes. The gateway skips a hung provider after **10 s** instead of 30 s |
+| 4. Monitoring | UptimeRobot | Its setup wizard also added a monitor for every page it guessed on the SmartAI site (`/admin`, `/cart`, ...). Pages behind sign-in or that do not exist look "down", which sent a burst of false alerts | Monitor **`/healthz` only**. UptimeRobot also keeps an uptime history and emails me if the gateway really goes down |
+
+**Result**, checked against a simulated sleeping gateway: the plan comes from Gemini directly after 5.0 s, and the next step goes straight to Gemini (0.0 s wait) instead of waiting another 15 s. A normal provider error such as a 503 does not trigger the one-minute skip; only a timeout or a refused connection does.
+
 ## Configuration
 
 Providers and routes live in `providers.yaml`; keys come only from environment variables.
 
 - **providers**: name, OpenAI-compatible `base_url`, the provider's `model` name, and the env var holding its key. A provider whose key is not set is left out at startup.
 - **routes**: named fallback orders. The default route is Gemini Flash-Lite → Gemini Flash → Groq (→ Ollama when `GATEWAY_INCLUDE_LOCAL=1`); `vision` uses only the Gemini models, since Groq's gpt-oss is text-only.
-- **limits**: bucket size and refill rate, timeouts, breaker threshold and cool-down.
+- **limits**: bucket size and refill rate, timeouts, breaker threshold and cool-down. A provider that has not started replying within `first_byte_timeout` (10 s) is skipped for the next one; a reply that has started is never cut off.
 - **stream_usage** (per provider, off by default): asks the provider to report token counts at the end of a stream (`stream_options.include_usage`), so streamed requests are costed too. Turn it on only for providers confirmed to accept it. It is on for Gemini and Groq (checked with `curl` on 2026-12-22), so the dashboard's token counts include streamed answers.
 
 Model names change often. Check each provider's current model list before deploying.
