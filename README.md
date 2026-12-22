@@ -6,6 +6,10 @@ Apps that call AI models directly break when their one provider has a bad minute
 
 **Live:** [dashboard](https://llm-gateway-z6fa.onrender.com/dashboard) (read-only) · API at `https://llm-gateway-z6fa.onrender.com/v1` (needs a client key). [SmartAI](https://github.com/brindhas110404/smartai) sends its chat, code, planning and vision calls through it.
 
+![SmartAI sends one Smart Assistant prompt; the gateway dashboard counts two requests, the planner and the answer](docs/smartai-gateway-live.gif)
+
+*Recorded live on 2026-12-22: one Smart Assistant prompt in SmartAI (right) arrives as two gateway requests (left), the plan and then the answer, both served by Gemini Flash-Lite.*
+
 > Runs on Render's free plan with Upstash Redis. A GitHub Actions job pings it every 10 minutes so it rarely sleeps; if it has slept, the first request takes up to a minute while it wakes, and SmartAI calls Gemini directly instead of waiting.
 
 ## What it does
@@ -119,6 +123,10 @@ For Prometheus or Grafana, scrape `GET /metrics`:
 On a public deployment, set `METRICS_TOKEN`: `/metrics` and `/stats` then need that bearer token, and the dashboard reads it from `?token=...` in its address. `PUBLIC_DASHBOARD=1` opens `/stats` (and so the dashboard) to anyone, read-only, while `/metrics` stays protected.
 
 ### Try an outage
+
+![Outage demo: Flash-Lite goes down, its breaker opens and the backups answer every request; when it recovers, the breaker probes and closes](docs/outage-demo.gif)
+
+*Simulated outage: the real gateway code with fake providers. Flash-Lite goes down and Flash fails half the time, so their breakers open and Groq carries the traffic without a single failed request; when Flash-Lite recovers, its breaker probes after the 8-second cool-down used here and closes.*
 
 `providers-demo.yaml` is the same config with Gemini Flash-Lite pointed at an address where nothing runs, so it always fails:
 
