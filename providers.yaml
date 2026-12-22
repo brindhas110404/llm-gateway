@@ -10,9 +10,9 @@ providers:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
     model: gemini-3.6-flash
     api_key_env: GEMINI_API_KEY
-  groq-llama:
+  groq-gpt-oss:
     base_url: https://api.groq.com/openai/v1
-    model: llama-3.3-70b-versatile
+    model: openai/gpt-oss-120b
     api_key_env: GROQ_API_KEY
   ollama-local:
     # Only used when GATEWAY_INCLUDE_LOCAL=1 (your own machine, with Ollama running).
@@ -23,8 +23,8 @@ providers:
 # A route is a fallback order. Clients choose one with the request's `model` field;
 # any other value uses default_route.
 routes:
-  default: [gemini-flash-lite, gemini-flash, groq-llama, ollama-local]
-  fast: [groq-llama, gemini-flash-lite]
+  default: [gemini-flash-lite, gemini-flash, groq-gpt-oss, ollama-local]
+  fast: [groq-gpt-oss, gemini-flash-lite]
 default_route: default
 
 limits:

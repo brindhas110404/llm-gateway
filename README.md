@@ -115,6 +115,16 @@ For Prometheus or Grafana, scrape `GET /metrics`:
 
 On a public deployment, set `METRICS_TOKEN`: `/metrics` and `/stats` then need that bearer token, and the dashboard reads it from `?token=...` in its address.
 
+### Try an outage
+
+`providers-demo.yaml` is the same config with Gemini Flash-Lite pointed at an address where nothing runs, so it always fails:
+
+```bash
+GATEWAY_CONFIG=providers-demo.yaml uvicorn app.main:app_factory --factory --port 8000
+```
+
+Send a few requests and watch `/dashboard`: Flash-Lite fails, its breaker opens after three failures, and the next provider answers. In a run on 2026-12-21 with real keys, Gemini Flash was also overloaded (503) at that moment, and Groq answered in 323 ms, so the request still succeeded.
+
 ## Configuration
 
 Providers and routes live in `providers.yaml`; keys come only from environment variables.
