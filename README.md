@@ -8,7 +8,7 @@ Apps that call AI models directly break when their one provider has a bad minute
 
 ![SmartAI sends one Smart Assistant prompt; the gateway dashboard counts two requests, the planner and the answer](docs/smartai-gateway-live.gif)
 
-*Recorded live on 2026-12-22: one Smart Assistant prompt in SmartAI (right) arrives as two gateway requests (left), the plan and then the answer, both served by Gemini Flash-Lite.*
+*Recorded live on 2026-12-22, before the planner moved to Groq: one Smart Assistant prompt in SmartAI (right) arrives as two gateway requests (left), the plan and then the answer. Plans now go through the `fast` route (Groq first), so today the plan is served by Groq and the answer by Gemini Flash-Lite.*
 
 > Runs on Render's free plan with Upstash Redis. UptimeRobot pings it every 5 minutes so it stays awake (see [Keeping it awake](#keeping-it-awake)); if it does sleep, SmartAI calls Gemini directly instead of waiting.
 
