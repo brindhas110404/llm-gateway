@@ -143,7 +143,7 @@ Providers and routes live in `providers.yaml`; keys come only from environment v
 - **providers**: name, OpenAI-compatible `base_url`, the provider's `model` name, and the env var holding its key. A provider whose key is not set is left out at startup.
 - **routes**: named fallback orders. The default route is Gemini Flash-Lite → Gemini Flash → Groq (→ Ollama when `GATEWAY_INCLUDE_LOCAL=1`); `vision` uses only the Gemini models, since Groq's gpt-oss is text-only.
 - **limits**: bucket size and refill rate, timeouts, breaker threshold and cool-down.
-- **stream_usage** (per provider, off by default): asks the provider to report token counts at the end of a stream (`stream_options.include_usage`), so streamed requests are costed too. Turn it on only for providers confirmed to accept it.
+- **stream_usage** (per provider, off by default): asks the provider to report token counts at the end of a stream (`stream_options.include_usage`), so streamed requests are costed too. Turn it on only for providers confirmed to accept it. It is on for Gemini and Groq (checked with `curl` on 2026-12-22), so the dashboard's token counts include streamed answers.
 
 Model names change often. Check each provider's current model list before deploying.
 

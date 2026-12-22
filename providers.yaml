@@ -5,14 +5,17 @@ providers:
   gemini-flash-lite:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
     model: gemini-3.5-flash-lite
+    stream_usage: true   # confirmed 2026-12-22: sends token counts at the end of a stream
     api_key_env: GEMINI_API_KEY
   gemini-flash:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
     model: gemini-3.6-flash
+    stream_usage: true   # confirmed 2026-12-22: sends token counts at the end of a stream
     api_key_env: GEMINI_API_KEY
   groq-gpt-oss:
     base_url: https://api.groq.com/openai/v1
     model: openai/gpt-oss-120b
+    stream_usage: true   # confirmed 2026-12-22: sends token counts at the end of a stream
     api_key_env: GROQ_API_KEY
   ollama-local:
     # Only used when GATEWAY_INCLUDE_LOCAL=1 (your own machine, with Ollama running).
@@ -33,6 +36,6 @@ limits:
   bucket_capacity: 30        # burst per client key
   bucket_refill_per_sec: 0.5 # 30 requests a minute sustained
   connect_timeout: 5
-  first_byte_timeout: 30
+  first_byte_timeout: 10  # seconds to wait for a reply to start; a hung provider is skipped after this
   breaker_failures: 3
   breaker_cooldown: 30
