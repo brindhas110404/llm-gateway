@@ -1,5 +1,7 @@
 # LLM Gateway
 
+[![tests](https://github.com/brindhas110404/llm-gateway/actions/workflows/tests.yml/badge.svg)](https://github.com/brindhas110404/llm-gateway/actions/workflows/tests.yml)
+
 One OpenAI-compatible endpoint in front of several AI providers. When a provider is down, slow or rate-limited, the gateway moves the request to the next provider in line, so the app calling it still gets an answer.
 
 Apps that call AI models directly break when their one provider has a bad minute, and they have no single place to cap usage or see what each request costs. This gateway handles all of that in one place. My SmartAI app is its first user.
@@ -166,7 +168,7 @@ Model names change often. Check each provider's current model list before deploy
 pytest
 ```
 
-36 tests run against fake providers, so every failure can be repeated without spending quota: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, failing open when the store is down, and the metrics.
+36 tests run against fake providers, so every failure can be repeated without spending quota. GitHub Actions runs them on every push, on Python 3.10 and 3.13 (the badge at the top). They cover: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, failing open when the store is down, and the metrics.
 
 The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 
