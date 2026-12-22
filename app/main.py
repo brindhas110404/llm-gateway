@@ -21,6 +21,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from .breaker import CircuitBreaker
+from .cache import MemoryCache, RedisCache, ResponseCache, cache_key
 from .config import Settings, load_settings
 from .metrics import Metrics, summarize
 from .ratelimit import Decision, MemoryRateLimiter, RateLimiter, RedisRateLimiter
@@ -40,6 +41,7 @@ def create_app(
     limiter: RateLimiter | None = None,
     breaker: CircuitBreaker | None = None,
     metrics: Metrics | None = None,
+    cache: ResponseCache | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
     breaker = breaker or CircuitBreaker(settings.breaker_failures, settings.breaker_cooldown)
@@ -54,11 +56,19 @@ def create_app(
         elif settings.redis_url:
             import redis.asyncio as aioredis
 
+            redis_client = aioredis.from_url(settings.redis_url)
             app.state.limiter = RedisRateLimiter(
-                aioredis.from_url(settings.redis_url), settings.bucket_capacity, settings.bucket_refill_per_sec
+                redis_client, settings.bucket_capacity, settings.bucket_refill_per_sec
             )
         else:
+            redis_client = None
             app.state.limiter = MemoryRateLimiter(settings.bucket_capacity, settings.bucket_refill_per_sec)
+        if cache is not None:
+            app.state.cache = cache
+        elif settings.redis_url:
+            app.state.cache = RedisCache(redis_client or aioredis.from_url(settings.redis_url))
+        else:
+            app.state.cache = MemoryCache()
         app.state.router = Router(settings, app.state.http, breaker, metrics)
         yield
         if own_http:
@@ -114,6 +124,29 @@ def create_app(
         if not route.providers:
             return _error(503, f"Route '{route.name}' has no providers configured.", "no_providers")
 
+        # Response cache: an exact repeat on a cached route is answered without a provider call.
+        # Streams are not cached, and a client can skip the cache with "Cache-Control: no-cache".
+        use_cache = (
+            route.cache_ttl > 0
+            and not body.get("stream")
+            and "no-cache" not in request.headers.get("cache-control", "").lower()
+        )
+        key = cache_key(client, route.name, body) if use_cache else None
+        if key:
+            cached = await request.app.state.cache.get(key)
+            metrics.cache.labels(route.name, "hit" if cached else "miss").inc()
+            if cached:
+                metrics.requests.labels(client, "ok").inc()
+                return JSONResponse(
+                    cached["body"],
+                    headers={
+                        "x-gateway-provider": cached.get("provider") or "",
+                        "x-gateway-attempts": "",
+                        "x-gateway-cache": "hit",
+                        "x-ratelimit-remaining": str(decision.remaining),
+                    },
+                )
+
         router: Router = request.app.state.router
         try:
             if body.get("stream"):
@@ -135,6 +168,10 @@ def create_app(
             "x-gateway-attempts": ",".join(f"{a.provider}={a.outcome}" for a in result.attempts),
             "x-ratelimit-remaining": str(decision.remaining),
         }
+        if key:
+            headers["x-gateway-cache"] = "miss"
+            if result.status == 200 and result.body is not None:
+                await request.app.state.cache.set(key, {"body": result.body, "provider": result.provider}, route.cache_ttl)
         if result.stream is not None:
             return StreamingResponse(result.stream, media_type="text/event-stream", headers=headers)
         return JSONResponse(result.body, status_code=result.status, headers=headers)
@@ -172,6 +209,7 @@ def create_app(
         return {
             "ok": True,
             "routes": {n: [p.name for p in r.providers] for n, r in settings.routes.items()},
+            "cache": {n: r.cache_ttl for n, r in settings.routes.items() if r.cache_ttl},
             "breakers": breaker.snapshot(),
             "rate_limiter": type(app.state.limiter).__name__,
         }

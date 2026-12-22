@@ -37,6 +37,8 @@ class Route:
 
     name: str
     providers: tuple[Provider, ...]
+    # Seconds to keep a successful non-streaming answer for an exact repeat. 0 = no cache.
+    cache_ttl: int = 0
 
 
 @dataclass
@@ -94,12 +96,17 @@ def load_settings(path: str | Path | None = None) -> Settings:
     def usable(p: Provider) -> bool:
         return p.api_key_env is None or bool(p.api_key)
 
+    cache_ttls = {name: int(ttl) for name, ttl in (data.get("cache") or {}).items()}
+    unknown = set(cache_ttls) - set(data["routes"])
+    if unknown:
+        raise ValueError(f"cache: lists routes that do not exist: {sorted(unknown)}")
+
     routes = {}
     for name, chain in data["routes"].items():
         chain_providers = tuple(providers[n] for n in chain if usable(providers[n]))
         if os.environ.get("GATEWAY_INCLUDE_LOCAL", "0") != "1":
             chain_providers = tuple(p for p in chain_providers if p.api_key_env is not None)
-        routes[name] = Route(name, chain_providers)
+        routes[name] = Route(name, chain_providers, cache_ttls.get(name, 0))
 
     limits = data.get("limits", {})
     return Settings(

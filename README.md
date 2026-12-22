@@ -24,6 +24,7 @@ Apps that call AI models directly break when their one provider has a bad minute
 | **Circuit breaker** | After 3 failures in a row a provider is skipped for 30 seconds, then one probe request decides whether it is back. |
 | **Rate limiting** | A token bucket per client key, stored in Redis and updated by one Lua script, so the check is atomic and shared by every gateway copy. Over the limit returns 429 with `Retry-After`. |
 | **Streaming** | Server-sent events pass straight through. The gateway can switch providers until the first byte is sent; after that, a failure ends the stream with an error event instead of mixing two answers. |
+| **Response cache** | An exact repeat of a request on a cached route is answered from Redis with no provider call (`x-gateway-cache: hit`). Only the planner route is cached; chat answers stay fresh. Each client key has its own cache. |
 | **Usage log** | One JSON line per request: client, provider, model, latency, tokens, estimated cost, number of fallbacks. |
 | **Visibility** | Every response says which provider answered (`x-gateway-provider`) and what was tried first (`x-gateway-attempts`). `GET /healthz` shows each provider's breaker state. |
 | **Metrics and dashboard** | `GET /metrics` serves Prometheus counters and latency histograms; `GET /dashboard` is a live page of the same numbers, with no extra setup. |
@@ -36,9 +37,10 @@ App (OpenAI SDK)
    ▼
 1. Check the client key ──────────── wrong or missing → 401
 2. Take a token from the key's bucket ─ empty → 429 + Retry-After  (Redis)
-3. For each provider in the route:
+3. Cached route and an exact repeat? ─ yes → answer from the cache, no provider call  (Redis)
+4. For each provider in the route:
       breaker open?        → skip for now
-      200                  → return it (or stream it)
+      200                  → return it (or stream it), and cache it if the route is cached
       400 / 413 / 422      → return it, no retry
       429, 5xx, timeout    → count a failure, try the next one
    all tried and failed → try the skipped ones as a last resort
@@ -94,6 +96,15 @@ The gateway's numbers sit close to what independent failures predict: a request 
 **Overhead** (2,000 requests; the fake provider answers instantly, so this is the gateway's own cost): the gateway adds **2.08 ms at p50 and 2.81 ms at p95** (1.52 → 3.6 ms). Real model calls take hundreds of milliseconds or more, so this is small next to them. Measured on a Linux cloud machine with everything on localhost; a network hop to a hosted gateway adds its own time.
 
 **Rate limit:** a burst of 100 requests against a bucket of 30 let **30** through and refused **70** with 429, every one with a `Retry-After` header.
+
+**Response cache** (measured with `python -m bench.cache_check` on 2026-12-22: 5 planner prompts, each sent twice to the cached `fast` route, real Groq calls, the gateway running on my Mac):
+
+| Request | Median time | Provider calls |
+| --- | --- | --- |
+| First time (miss) | 603 ms | 5 of 5 (Groq) |
+| Exact repeat (hit) | 3 ms | 0 of 5 |
+
+A repeated plan comes back about 200 times faster and uses no provider quota. Through the deployed gateway, the network round trip to Render is added to both rows.
 
 ### What the benchmark caught
 
@@ -158,6 +169,7 @@ Providers and routes live in `providers.yaml`; keys come only from environment v
 - **providers**: name, OpenAI-compatible `base_url`, the provider's `model` name, and the env var holding its key. A provider whose key is not set is left out at startup.
 - **routes**: named fallback orders. The default route is Gemini Flash-Lite → Gemini Flash → Groq (→ Ollama when `GATEWAY_INCLUDE_LOCAL=1`); `vision` uses only the Gemini models, since Groq's gpt-oss is text-only.
 - **limits**: bucket size and refill rate, timeouts, breaker threshold and cool-down. A provider that has not started replying within `first_byte_timeout` (10 s) is skipped for the next one; a reply that has started is never cut off.
+- **cache**: routes whose exact repeats are answered from cache, with a time-to-live in seconds. Only `fast: 3600` (the Smart Assistant planner) is set: the same prompt should get the same plan. Streams are never cached, and a client can skip the cache with `Cache-Control: no-cache`.
 - **stream_usage** (per provider, off by default): asks the provider to report token counts at the end of a stream (`stream_options.include_usage`), so streamed requests are costed too. Turn it on only for providers confirmed to accept it. It is on for Gemini and Groq (checked with `curl` on 2026-12-22), so the dashboard's token counts include streamed answers.
 
 Model names change often. Check each provider's current model list before deploying.
@@ -168,7 +180,9 @@ Model names change often. Check each provider's current model list before deploy
 pytest
 ```
 
-36 tests run against fake providers, so every failure can be repeated without spending quota. GitHub Actions runs them on every push, on Python 3.10 and 3.13 (the badge at the top). They cover: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, failing open when the store is down, and the metrics.
+49 tests run against fake providers, so every failure can be repeated without spending quota. GitHub Actions runs them on every push, on Python 3.10 and 3.13 (the badge at the top). They cover: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, failing open when the store is down, the response cache (hits, misses, expiry, per-client separation, nothing cached on errors or streams, failing open), and the metrics.
+
+`python -m bench.cache_check` measures the cache against a running gateway (see Results).
 
 The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 
@@ -176,6 +190,7 @@ The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 
 - **OpenAI-compatible, not a custom API.** Apps switch with two lines (`baseURL`, `apiKey`). SmartAI already uses the OpenAI SDK, so it needs no rewrite.
 - **Rate limits in Redis, breakers in memory.** Limits must be shared: in-memory counters reset on restart and are wrong with two copies. A breaker that learns per copy costs at most three extra failed requests per copy, which is not worth a network round trip on every request.
+- **Cache only what should repeat.** A plan for the same prompt should be the same, so the planner route is cached. A chat answer should not be: asking for a haiku twice should give two haikus. The key covers the whole request (messages, temperature, response format) plus the client, so a cached answer is never served for a different question or to a different app.
 - **Fall back only on provider failures.** A bad request would fail on every provider and waste quota on each one.
 - **Never switch mid-stream.** Splicing the end of one model's answer onto another's start would produce text no model wrote.
 - **A broken rate-limit store fails open.** If Redis is unreachable, requests go through without a limit and the failure is logged and counted (`gateway_rate_limiter_errors_total`), instead of every request returning 500. Found on the first deploy, when a mistyped Redis URL broke every request.
@@ -187,7 +202,8 @@ The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 2. ~~Reliability: fallback, timeouts, circuit breaker, Redis token bucket~~
 3. ~~Metrics, a live dashboard, and measured results~~
 4. ~~Deploy (Render + Upstash Redis) and move SmartAI onto it~~
-5. Later: OpenTelemetry traces and a Grafana dashboard (Docker Compose)
+5. ~~Response cache for repeated planner requests, CI on every push~~
+6. Later: OpenTelemetry traces and a Grafana dashboard (Docker Compose)
 
 ## License
 

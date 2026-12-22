@@ -52,6 +52,12 @@ class Metrics:
             "Times the rate-limit store failed and a request was let through unlimited.",
             registry=r,
         )
+        self.cache = Counter(
+            "gateway_cache_total",
+            "Response cache lookups on cached routes: hit (answered from cache) or miss.",
+            ["route", "result"],
+            registry=r,
+        )
         self.breaker = Gauge(
             "gateway_breaker_state", "Circuit breaker per provider: 0 closed, 1 half-open, 2 open.",
             ["provider"], registry=r,
@@ -89,6 +95,7 @@ def summarize(metrics: "Metrics") -> dict:
 
     fallbacks = 0.0
     rate_limited = 0.0
+    cache = {"hit": 0.0, "miss": 0.0}
     for family in metrics.registry.collect():
         for s in family.samples:
             name, labels, value = s.name, s.labels, s.value
@@ -101,6 +108,8 @@ def summarize(metrics: "Metrics") -> dict:
                 fallbacks += value
             elif name == "gateway_rate_limited_total":
                 rate_limited += value
+            elif name == "gateway_cache_total":
+                cache[labels["result"]] = cache.get(labels["result"], 0) + value
             elif name == "gateway_provider_latency_seconds_sum":
                 prov(labels["provider"])["latency_sum"] += value
             elif name == "gateway_provider_latency_seconds_count":
@@ -115,4 +124,12 @@ def summarize(metrics: "Metrics") -> dict:
     for p in providers.values():
         n = p.pop("latency_count")
         p["avg_latency_ms"] = round(p.pop("latency_sum") / n * 1000) if n else None
-    return {"requests": requests, "fallbacks": fallbacks, "rate_limited": rate_limited, "providers": providers}
+    lookups = cache["hit"] + cache["miss"]
+    cache["hit_rate"] = round(cache["hit"] / lookups, 3) if lookups else None
+    return {
+        "requests": requests,
+        "fallbacks": fallbacks,
+        "rate_limited": rate_limited,
+        "cache": cache,
+        "providers": providers,
+    }

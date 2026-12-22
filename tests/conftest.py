@@ -79,7 +79,11 @@ def provider(name: str, cost: float = 0.0) -> Provider:
 def make_settings(**overrides) -> Settings:
     chain = (provider("alpha"), provider("beta"), provider("gamma"))
     s = Settings(
-        routes={"default": Route("default", chain), "solo": Route("solo", (provider("beta"),))},
+        routes={
+            "default": Route("default", chain),
+            "solo": Route("solo", (provider("beta"),)),
+            "cached": Route("cached", (provider("alpha"), provider("beta")), cache_ttl=60),
+        },
         default_route="default",
         client_keys={"sk-test": "smartai"},
         bucket_capacity=100,
@@ -101,10 +105,10 @@ def fakes():
 def make_client(fakes):
     from fastapi.testclient import TestClient
 
-    def _make(settings=None, limiter=None, breaker=None):
+    def _make(settings=None, limiter=None, breaker=None, cache=None):
         settings = settings or make_settings()
         http = httpx.AsyncClient(transport=httpx.MockTransport(fakes.handler))
-        app = create_app(settings, http=http, limiter=limiter, breaker=breaker)
+        app = create_app(settings, http=http, limiter=limiter, breaker=breaker, cache=cache)
         return TestClient(app)
 
     return _make

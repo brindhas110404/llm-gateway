@@ -42,6 +42,7 @@
     <div class="card"><div class="label">Answered by a backup</div><div class="value" id="fallbacks">–</div></div>
     <div class="card"><div class="label">Rate-limited</div><div class="value" id="limited">–</div></div>
     <div class="card"><div class="label">Every provider failed</div><div class="value" id="failed">–</div></div>
+    <div class="card"><div class="label">Answered from cache</div><div class="value" id="cache">–</div><div class="label" id="cache-rate"></div></div>
   </div>
 
   <table>
@@ -103,6 +104,10 @@
       el("fallbacks").textContent = fmt(s.fallbacks);
       el("limited").textContent = fmt(s.rate_limited);
       el("failed").textContent = fmt(s.requests.all_failed || 0);
+      const c = s.cache || {};
+      el("cache").textContent = fmt(c.hit || 0);
+      el("cache-rate").textContent = c.hit_rate == null ? "no cached routes used yet"
+        : Math.round(c.hit_rate * 100) + "% of " + fmt((c.hit || 0) + (c.miss || 0)) + " lookups, no provider call";
       const names = Object.keys(s.providers);
       const body = el("rows");
       body.replaceChildren(...(names.length ? names.map(n => row(n, s.providers[n])) : [emptyRow()]));

@@ -330,3 +330,148 @@ def test_public_dashboard_opens_stats_but_not_metrics(make_client, monkeypatch):
     with make_client() as c:
         assert c.get("/stats").status_code == 200
         assert c.get("/metrics").status_code == 401
+
+
+# ---------- response cache ----------
+
+from app.cache import MemoryCache, RedisCache, cache_key  # noqa: E402
+
+CACHED = {**MSG, "model": "cached"}
+
+
+def provider_calls(fakes):
+    return [name for name, _ in fakes.calls]
+
+
+def test_cache_answers_an_exact_repeat_without_a_provider_call(make_client, fakes):
+    with make_client() as c:
+        first = c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+        second = c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+    assert first.headers["x-gateway-cache"] == "miss"
+    assert second.headers["x-gateway-cache"] == "hit"
+    assert second.json() == first.json()
+    assert second.headers["x-gateway-provider"] == "alpha"  # who answered originally
+    assert provider_calls(fakes) == ["alpha"]  # the repeat never reached a provider
+
+
+def test_cache_key_covers_messages_and_settings_but_not_streaming_flags(make_client, fakes):
+    with make_client() as c:
+        c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+        other_msg = c.post("/v1/chat/completions", json={**CACHED, "messages": [{"role": "user", "content": "bye"}]}, headers=AUTH)
+        other_temp = c.post("/v1/chat/completions", json={**CACHED, "temperature": 0.2}, headers=AUTH)
+    assert other_msg.headers["x-gateway-cache"] == "miss"
+    assert other_temp.headers["x-gateway-cache"] == "miss"
+    assert cache_key("smartai", "cached", {**CACHED, "stream": False}) == cache_key("smartai", "cached", CACHED)
+
+
+def test_cache_only_on_routes_that_enable_it(make_client, fakes):
+    with make_client() as c:
+        c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+    assert "x-gateway-cache" not in r.headers
+    assert provider_calls(fakes) == ["alpha", "alpha"]
+
+
+def test_streams_are_not_cached(make_client, fakes):
+    with make_client() as c:
+        for _ in range(2):
+            r = c.post("/v1/chat/completions", json={**CACHED, "stream": True}, headers=AUTH)
+            assert "x-gateway-cache" not in r.headers
+    assert provider_calls(fakes) == ["alpha", "alpha"]
+
+
+def test_no_cache_header_skips_the_cache(make_client, fakes):
+    with make_client() as c:
+        c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+        r = c.post("/v1/chat/completions", json=CACHED, headers={**AUTH, "cache-control": "no-cache"})
+    assert "x-gateway-cache" not in r.headers
+    assert provider_calls(fakes) == ["alpha", "alpha"]
+
+
+def test_clients_never_share_cached_answers(make_client, fakes):
+    settings = make_settings(client_keys={"sk-test": "smartai", "sk-other": "other"})
+    with make_client(settings) as c:
+        c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+        r = c.post("/v1/chat/completions", json=CACHED, headers={"authorization": "Bearer sk-other"})
+    assert r.headers["x-gateway-cache"] == "miss"
+    assert provider_calls(fakes) == ["alpha", "alpha"]
+
+
+def test_failures_and_bad_requests_are_not_cached(make_client, fakes):
+    fakes.set("alpha", 400, "ok")
+    with make_client() as c:
+        bad = c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+        retry = c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+    assert bad.status_code == 400
+    assert retry.status_code == 200 and retry.headers["x-gateway-cache"] == "miss"
+
+
+def test_fallback_answer_is_cached_with_its_provider(make_client, fakes):
+    fakes.set("alpha", 503)
+    with make_client() as c:
+        c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+        r = c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+    assert r.headers["x-gateway-cache"] == "hit"
+    assert r.headers["x-gateway-provider"] == "beta"
+
+
+async def test_memory_cache_expires_and_drops_oldest():
+    now = [0.0]
+    cache = MemoryCache(max_entries=2, clock=lambda: now[0])
+    await cache.set("a", {"v": 1}, ttl=10)
+    assert await cache.get("a") == {"v": 1}
+    now[0] = 10.0
+    assert await cache.get("a") is None  # expired
+    await cache.set("x", {"v": 1}, ttl=60)
+    await cache.set("y", {"v": 2}, ttl=60)
+    await cache.set("z", {"v": 3}, ttl=60)
+    assert await cache.get("x") is None and await cache.get("z") == {"v": 3}  # oldest dropped
+
+
+async def test_redis_cache_round_trip_and_expiry():
+    r = fakeredis.aioredis.FakeRedis()
+    cache = RedisCache(r)
+    await cache.set("k", {"body": {"a": 1}, "provider": "alpha"}, ttl=60)
+    assert await cache.get("k") == {"body": {"a": 1}, "provider": "alpha"}
+    assert 0 < await r.ttl("k") <= 60
+
+
+def test_broken_cache_store_fails_open(make_client, fakes):
+    class BrokenRedis:
+        async def get(self, key):
+            raise ConnectionError("down")
+
+        async def set(self, key, value, ex=None):
+            raise ConnectionError("down")
+
+    with make_client(cache=RedisCache(BrokenRedis())) as c:
+        r = c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+    assert r.status_code == 200 and r.headers["x-gateway-cache"] == "miss"
+
+
+def test_cache_shows_in_stats_and_healthz(make_client, fakes):
+    with make_client() as c:
+        for _ in range(3):
+            c.post("/v1/chat/completions", json=CACHED, headers=AUTH)
+        stats = c.get("/stats").json()
+        health = c.get("/healthz").json()
+    assert stats["cache"]["hit"] == 2 and stats["cache"]["miss"] == 1
+    assert stats["cache"]["hit_rate"] == 0.667
+    assert health["cache"] == {"cached": 60}
+
+
+def test_config_cache_section(tmp_path, monkeypatch):
+    from app.config import load_settings
+
+    monkeypatch.setenv("K", "x")
+    cfg = tmp_path / "p.yaml"
+    cfg.write_text(
+        "providers:\n  a: {base_url: 'https://a.test/v1', model: m, api_key_env: K}\n"
+        "routes:\n  default: [a]\n  fast: [a]\n"
+        "cache:\n  fast: 3600\n"
+    )
+    s = load_settings(cfg)
+    assert s.routes["fast"].cache_ttl == 3600 and s.routes["default"].cache_ttl == 0
+    cfg.write_text(cfg.read_text().replace("fast: 3600", "nope: 10"))
+    with pytest.raises(ValueError):
+        load_settings(cfg)

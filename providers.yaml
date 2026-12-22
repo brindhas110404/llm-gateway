@@ -32,6 +32,12 @@ routes:
   vision: [gemini-flash-lite, gemini-flash]
 default_route: default
 
+# Response cache: an exact repeat of a non-streaming request on these routes is answered
+# from Redis for this many seconds, with no provider call. Only the planner route: the same
+# prompt should get the same plan, while chat answers should stay fresh.
+cache:
+  fast: 3600
+
 limits:
   bucket_capacity: 30        # burst per client key
   bucket_refill_per_sec: 0.5 # 30 requests a minute sustained
