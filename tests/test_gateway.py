@@ -1,0 +1,214 @@
+import json
+
+import fakeredis.aioredis
+import pytest
+
+from app.breaker import CircuitBreaker
+from app.config import parse_client_keys
+from app.ratelimit import MemoryRateLimiter, RedisRateLimiter
+
+from .conftest import AUTH, MSG, make_settings
+
+
+# ---------- happy path and request shape ----------
+
+def test_first_provider_answers_and_model_is_rewritten(make_client, fakes):
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json={**MSG, "model": "default"}, headers=AUTH)
+    assert r.status_code == 200
+    assert r.json()["choices"][0]["message"]["content"] == "hi from alpha"
+    assert r.headers["x-gateway-provider"] == "alpha"
+    assert fakes.calls[0][1]["model"] == "alpha-model"  # the provider's own model name
+
+
+def test_unknown_model_uses_default_route(make_client, fakes):
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json={**MSG, "model": "gemini-3.5-flash-lite"}, headers=AUTH)
+    assert r.headers["x-gateway-provider"] == "alpha"
+
+
+def test_named_route_is_used(make_client, fakes):
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json={**MSG, "model": "solo"}, headers=AUTH)
+    assert r.headers["x-gateway-provider"] == "beta"
+
+
+# ---------- fallback ----------
+
+@pytest.mark.parametrize("failure", [429, 500, 503, 401, 404, "timeout", "drop"])
+def test_falls_back_on_provider_failures(make_client, fakes, failure):
+    fakes.set("alpha", failure)
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+    assert r.status_code == 200
+    assert r.headers["x-gateway-provider"] == "beta"
+    assert r.headers["x-gateway-attempts"].startswith("alpha=")
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_bad_request_is_not_retried(make_client, fakes, status):
+    fakes.set("alpha", status)
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+    assert r.status_code == status
+    assert [name for name, _ in fakes.calls] == ["alpha"]  # beta and gamma never called
+
+
+def test_all_providers_fail_returns_503_with_attempts(make_client, fakes):
+    for n in ("alpha", "beta", "gamma"):
+        fakes.set(n, 503)
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+    assert r.status_code == 503
+    assert [a["provider"] for a in r.json()["error"]["attempts"]] == ["alpha", "beta", "gamma"]
+    assert "retry-after" not in r.headers
+
+
+def test_all_rate_limited_sets_retry_after(make_client, fakes):
+    for n in ("alpha", "beta", "gamma"):
+        fakes.set(n, 429)
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+    assert r.status_code == 503 and r.headers["retry-after"] == "30"
+
+
+# ---------- circuit breaker ----------
+
+def test_breaker_skips_failing_provider_then_probes_after_cooldown(make_client, fakes):
+    now = [0.0]
+    breaker = CircuitBreaker(failures=3, cooldown=30, clock=lambda: now[0])
+    fakes.set("alpha", 503)
+    with make_client(breaker=breaker) as c:
+        for _ in range(3):
+            c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        assert breaker.state("alpha") == "open"
+        calls_before = len(fakes.calls)
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        assert "alpha=skipped: breaker open" in r.headers["x-gateway-attempts"]
+        assert fakes.calls[calls_before][0] == "beta"  # no request sent to alpha
+
+        now[0] = 31  # cool-down over: one probe goes to alpha, and it now succeeds
+        fakes.set("alpha", "ok")
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        assert r.headers["x-gateway-provider"] == "alpha"
+        assert breaker.state("alpha") == "closed"
+
+
+def test_breaker_reopens_after_failed_probe():
+    now = [0.0]
+    b = CircuitBreaker(failures=2, cooldown=10, clock=lambda: now[0])
+    b.record_failure("p"); b.record_failure("p")
+    assert b.state("p") == "open" and not b.allow("p")
+    now[0] = 10
+    assert b.allow("p")          # the probe
+    assert not b.allow("p")      # only one probe at a time
+    b.record_failure("p")
+    assert b.state("p") == "open"
+
+
+def test_client_errors_do_not_trip_breaker(make_client, fakes):
+    breaker = CircuitBreaker(failures=2, cooldown=30)
+    fakes.set("alpha", 400)
+    with make_client(breaker=breaker) as c:
+        for _ in range(3):
+            c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+    assert breaker.state("alpha") == "closed"
+
+
+# ---------- streaming ----------
+
+def _events(text):
+    return [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
+
+
+def test_stream_passes_through(make_client, fakes):
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json={**MSG, "stream": True}, headers=AUTH)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    events = _events(r.text)
+    assert events[-1] == "[DONE]"
+    content = "".join(json.loads(e)["choices"][0]["delta"]["content"] for e in events[:2])
+    assert content == "Hello"
+    assert fakes.calls[0][1]["stream"] is True
+
+
+def test_stream_falls_back_before_first_byte(make_client, fakes):
+    fakes.set("alpha", 503)
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json={**MSG, "stream": True}, headers=AUTH)
+    assert r.status_code == 200 and r.headers["x-gateway-provider"] == "beta"
+    assert _events(r.text)[-1] == "[DONE]"
+
+
+def test_stream_break_mid_answer_ends_with_error_event(make_client, fakes):
+    breaker = CircuitBreaker(failures=1, cooldown=30)
+    fakes.set("alpha", "stream-break")
+    with make_client(breaker=breaker) as c:
+        r = c.post("/v1/chat/completions", json={**MSG, "stream": True}, headers=AUTH)
+    events = _events(r.text)
+    assert "error" in json.loads(events[-2]) and events[-1] == "[DONE]"
+    assert [n for n, _ in fakes.calls] == ["alpha"]  # no switch once streaming started
+    assert breaker.state("alpha") == "open"
+
+
+# ---------- auth and input ----------
+
+def test_missing_or_wrong_key_is_401(make_client):
+    with make_client() as c:
+        assert c.post("/v1/chat/completions", json=MSG).status_code == 401
+        assert c.post("/v1/chat/completions", json=MSG, headers={"authorization": "Bearer nope"}).status_code == 401
+
+
+def test_auth_off_when_no_keys_configured(make_client):
+    with make_client(settings=make_settings(client_keys={})) as c:
+        assert c.post("/v1/chat/completions", json=MSG).status_code == 200
+
+
+def test_empty_messages_rejected(make_client, fakes):
+    with make_client() as c:
+        r = c.post("/v1/chat/completions", json={"messages": []}, headers=AUTH)
+    assert r.status_code == 400 and fakes.calls == []
+
+
+def test_parse_client_keys():
+    assert parse_client_keys("smartai:sk-a, demo:sk-b") == {"sk-a": "smartai", "sk-b": "demo"}
+    with pytest.raises(ValueError):
+        parse_client_keys("no-colon")
+
+
+# ---------- rate limiting ----------
+
+def test_rate_limit_returns_429_with_retry_after(make_client, fakes):
+    now = [0.0]
+    limiter = MemoryRateLimiter(capacity=2, refill_per_sec=0.5, clock=lambda: now[0])
+    with make_client(limiter=limiter) as c:
+        codes = [c.post("/v1/chat/completions", json=MSG, headers=AUTH).status_code for _ in range(3)]
+        assert codes == [200, 200, 429]
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        assert r.headers["retry-after"] == "2"  # one token back after 2 s at 0.5/s
+        now[0] = 2.0
+        assert c.post("/v1/chat/completions", json=MSG, headers=AUTH).status_code == 200
+    assert len(fakes.calls) == 3  # rejected requests never reach a provider
+
+
+@pytest.mark.asyncio
+async def test_redis_token_bucket_matches_memory_version():
+    r = fakeredis.aioredis.FakeRedis()
+    now = [1000.0]
+    limiter = RedisRateLimiter(r, capacity=3, refill_per_sec=1.0, clock=lambda: now[0])
+    results = [(await limiter.take("smartai")).allowed for _ in range(4)]
+    assert results == [True, True, True, False]
+    other = await limiter.take("demo")  # separate bucket per key
+    assert other.allowed
+    now[0] += 1.0
+    assert (await limiter.take("smartai")).allowed
+    assert not (await limiter.take("smartai")).allowed
+
+
+def test_healthz_reports_breakers(make_client, fakes):
+    fakes.set("alpha", 503)
+    with make_client() as c:
+        c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        h = c.get("/healthz").json()
+    assert h["ok"] and h["routes"]["default"] == ["alpha", "beta", "gamma"]
+    assert h["breakers"]["alpha"] == "closed"  # one failure is below the threshold of 3

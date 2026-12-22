@@ -1,0 +1,36 @@
+# Providers the gateway can call. Every one speaks the OpenAI chat-completions format.
+# Keys come from the environment variable named in api_key_env, never from this file.
+# A provider whose key is not set is left out at startup.
+providers:
+  gemini-flash-lite:
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    model: gemini-3.5-flash-lite
+    api_key_env: GEMINI_API_KEY
+  gemini-flash:
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    model: gemini-3.6-flash
+    api_key_env: GEMINI_API_KEY
+  groq-llama:
+    base_url: https://api.groq.com/openai/v1
+    model: llama-3.3-70b-versatile
+    api_key_env: GROQ_API_KEY
+  ollama-local:
+    # Only used when GATEWAY_INCLUDE_LOCAL=1 (your own machine, with Ollama running).
+    base_url: http://localhost:11434/v1
+    model: llama3.2
+    api_key_env: null
+
+# A route is a fallback order. Clients choose one with the request's `model` field;
+# any other value uses default_route.
+routes:
+  default: [gemini-flash-lite, gemini-flash, groq-llama, ollama-local]
+  fast: [groq-llama, gemini-flash-lite]
+default_route: default
+
+limits:
+  bucket_capacity: 30        # burst per client key
+  bucket_refill_per_sec: 0.5 # 30 requests a minute sustained
+  connect_timeout: 5
+  first_byte_timeout: 30
+  breaker_failures: 3
+  breaker_cooldown: 30
