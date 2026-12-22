@@ -47,6 +47,11 @@ class Metrics:
         self.rate_limited = Counter(
             "gateway_rate_limited_total", "Requests refused by the per-key rate limit.", ["client"], registry=r
         )
+        self.limiter_errors = Counter(
+            "gateway_rate_limiter_errors_total",
+            "Times the rate-limit store failed and a request was let through unlimited.",
+            registry=r,
+        )
         self.breaker = Gauge(
             "gateway_breaker_state", "Circuit breaker per provider: 0 closed, 1 half-open, 2 open.",
             ["provider"], registry=r,

@@ -111,6 +111,7 @@ For Prometheus or Grafana, scrape `GET /metrics`:
 | `gateway_provider_latency_seconds{provider, stream}` | Latency histogram per provider |
 | `gateway_tokens_total{provider, kind}`, `gateway_cost_usd_total{provider}` | Tokens and estimated cost |
 | `gateway_rate_limited_total{client}` | Requests refused by the rate limit |
+| `gateway_rate_limiter_errors_total` | Requests let through because the rate-limit store failed |
 | `gateway_breaker_state{provider}` | 0 closed, 1 half-open, 2 open |
 
 On a public deployment, set `METRICS_TOKEN`: `/metrics` and `/stats` then need that bearer token, and the dashboard reads it from `?token=...` in its address.
@@ -142,7 +143,7 @@ Model names change often. Check each provider's current model list before deploy
 pytest
 ```
 
-34 tests run against fake providers, so every failure can be repeated without spending quota: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, and the metrics.
+35 tests run against fake providers, so every failure can be repeated without spending quota: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, failing open when the store is down, and the metrics.
 
 The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 
@@ -152,6 +153,7 @@ The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 - **Rate limits in Redis, breakers in memory.** Limits must be shared: in-memory counters reset on restart and are wrong with two copies. A breaker that learns per copy costs at most three extra failed requests per copy, which is not worth a network round trip on every request.
 - **Fall back only on provider failures.** A bad request would fail on every provider and waste quota on each one.
 - **Never switch mid-stream.** Splicing the end of one model's answer onto another's start would produce text no model wrote.
+- **A broken rate-limit store fails open.** If Redis is unreachable, requests go through without a limit and the failure is logged and counted (`gateway_rate_limiter_errors_total`), instead of every request returning 500. Found on the first deploy, when a mistyped Redis URL broke every request.
 - **An open breaker reorders, it never refuses.** Skipped providers are still tried when everything else has failed (see "What the benchmark caught").
 
 ## Roadmap

@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from .breaker import CircuitBreaker
 from .config import Settings, load_settings
 from .metrics import Metrics, summarize
-from .ratelimit import MemoryRateLimiter, RateLimiter, RedisRateLimiter
+from .ratelimit import Decision, MemoryRateLimiter, RateLimiter, RedisRateLimiter
 from .router import AllProvidersFailed, Router
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -85,7 +85,14 @@ def create_app(
             metrics.requests.labels("unknown", "unauthorized").inc()
             return _error(401, "Missing or invalid API key.", "invalid_api_key")
 
-        decision = await request.app.state.limiter.take(client)
+        try:
+            decision = await request.app.state.limiter.take(client)
+        except Exception as e:  # noqa: BLE001 - any store failure
+            # Fail open: a broken rate-limit store must not take the whole gateway down.
+            # The request goes through unlimited, and the failure is logged and counted.
+            logging.getLogger("gateway").warning("rate limiter unavailable, allowing request: %s", type(e).__name__)
+            metrics.limiter_errors.inc()
+            decision = Decision(allowed=True, remaining=-1, retry_after=0)
         if not decision.allowed:
             metrics.rate_limited.labels(client).inc()
             metrics.requests.labels(client, "rate_limited").inc()
@@ -163,6 +170,7 @@ def create_app(
             "ok": True,
             "routes": {n: [p.name for p in r.providers] for n, r in settings.routes.items()},
             "breakers": breaker.snapshot(),
+            "rate_limiter": type(app.state.limiter).__name__,
         }
 
     return app

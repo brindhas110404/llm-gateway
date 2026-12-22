@@ -305,3 +305,20 @@ def test_all_breakers_open_still_tries_providers_as_last_resort(make_client, fak
     assert second.status_code == 200 and second.headers["x-gateway-provider"] == "alpha"
     assert second.headers["x-gateway-attempts"].startswith("alpha=skipped: breaker open,beta=skipped")
     assert breaker.state("alpha") == "closed"  # the last-resort success closed it
+
+
+def test_rate_limiter_failure_fails_open(make_client, fakes):
+    """Found in the first deploy: a bad Redis URL made every request a 500. A broken
+    rate-limit store should cost the rate limit, not the whole gateway."""
+
+    class BrokenLimiter:
+        async def take(self, key):
+            raise ConnectionError("Connection closed by server.")
+
+    with make_client(limiter=BrokenLimiter()) as c:
+        r = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        m = c.get("/metrics").text
+        h = c.get("/healthz").json()
+    assert r.status_code == 200 and r.headers["x-gateway-provider"] == "alpha"
+    assert _metric(m, "gateway_rate_limiter_errors_total") == 1
+    assert h["rate_limiter"] == "BrokenLimiter"
