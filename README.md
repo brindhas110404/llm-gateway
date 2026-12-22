@@ -106,6 +106,17 @@ The gateway's numbers sit close to what independent failures predict: a request 
 
 A repeated plan comes back about 200 times faster and uses no provider quota. Through the deployed gateway, the network round trip to Render is added to both rows.
 
+**Seen in real traffic.** The tables above use fake providers so failures can be injected on purpose (fault injection) and every run repeats exactly. The gateway has also handled real outages. On the morning of 2026-12-22, Gemini Flash-Lite was overloaded while SmartAI was running through the live gateway. Its dashboard recorded:
+
+| Provider | What happened |
+| --- | --- |
+| Gemini Flash-Lite | 4 × 503 (overloaded); 3 more requests skipped while its breaker was open |
+| Gemini Flash | 2 timeouts |
+| Groq gpt-oss-120b | 11 answers, average 429 ms |
+| **Result** | **22 requests answered, 7 of them by a backup provider, none refused** |
+
+Earlier the same day, with real keys, Gemini Flash returned 503 during the outage demo and Groq answered in 323 ms. The planner comparison in SmartAI's README and the cache results above also use real provider calls.
+
 ### What the benchmark caught
 
 The first run showed the gateway doing **worse** than no gateway: at a 25% failure rate it answered 32.9% of requests, against 76.7% for a single provider called directly ([`bench/results_before_fix.json`](bench/results_before_fix.json)). With random failures, three in a row eventually happen on every provider, so every breaker opened, and the gateway then refused all requests for the 30-second cool-down without calling anyone.
