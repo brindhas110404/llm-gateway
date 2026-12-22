@@ -1,0 +1,24 @@
+# Render Blueprint: deploys the gateway as a free web service.
+# Secrets marked `sync: false` are asked for once, when the Blueprint is created.
+services:
+  - type: web
+    name: llm-gateway
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app_factory --factory --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      # name:key pairs, e.g. smartai:sk-gw-...  (the key SmartAI will send)
+      - key: GATEWAY_KEYS
+        sync: false
+      # Upstash Redis URL (rediss://...), so rate limits survive restarts
+      - key: REDIS_URL
+        sync: false
+      # Protects /metrics, /stats and the dashboard (open it with ?token=...)
+      - key: METRICS_TOKEN
+        generateValue: true
