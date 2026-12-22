@@ -22,6 +22,9 @@ class Provider:
     # Rough USD per 1M tokens, only for the usage log. 0 for free tiers.
     input_cost_per_m: float = 0.0
     output_cost_per_m: float = 0.0
+    # Ask for token counts at the end of a stream (stream_options.include_usage).
+    # Off by default: turn it on only for providers confirmed to accept it.
+    stream_usage: bool = False
 
     @property
     def api_key(self) -> str | None:
@@ -83,6 +86,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             api_key_env=p.get("api_key_env"),
             input_cost_per_m=float(p.get("input_cost_per_m", 0)),
             output_cost_per_m=float(p.get("output_cost_per_m", 0)),
+            stream_usage=bool(p.get("stream_usage", False)),
         )
         for name, p in data["providers"].items()
     }

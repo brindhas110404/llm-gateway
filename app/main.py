@@ -3,24 +3,31 @@
 POST /v1/chat/completions   chat, streaming or not; `model` picks a route (unknown -> default)
 GET  /v1/models             the routes a client can ask for
 GET  /healthz               liveness, plus each provider's breaker state
+GET  /metrics               Prometheus metrics
+GET  /stats                 the same counts as JSON, for the dashboard
+GET  /dashboard             a live page of those counts
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import secrets
+from pathlib import Path
 from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from .breaker import CircuitBreaker
 from .config import Settings, load_settings
+from .metrics import Metrics, summarize
 from .ratelimit import MemoryRateLimiter, RateLimiter, RedisRateLimiter
 from .router import AllProvidersFailed, Router
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per upstream call is noise; our usage log covers it
 
 
 def _error(status: int, message: str, kind: str, headers: dict | None = None, **extra) -> JSONResponse:
@@ -32,9 +39,11 @@ def create_app(
     http: httpx.AsyncClient | None = None,
     limiter: RateLimiter | None = None,
     breaker: CircuitBreaker | None = None,
+    metrics: Metrics | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
     breaker = breaker or CircuitBreaker(settings.breaker_failures, settings.breaker_cooldown)
+    metrics = metrics or Metrics()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -50,12 +59,13 @@ def create_app(
             )
         else:
             app.state.limiter = MemoryRateLimiter(settings.bucket_capacity, settings.bucket_refill_per_sec)
-        app.state.router = Router(settings, app.state.http, breaker)
+        app.state.router = Router(settings, app.state.http, breaker, metrics)
         yield
         if own_http:
             await app.state.http.aclose()
 
     app = FastAPI(title="LLM Gateway", lifespan=lifespan)
+    app.state.metrics = metrics
 
     def identify(request: Request) -> str | None:
         """Returns the client's name, or None if the key is missing or wrong."""
@@ -72,10 +82,13 @@ def create_app(
     async def chat(request: Request):
         client = identify(request)
         if client is None:
+            metrics.requests.labels("unknown", "unauthorized").inc()
             return _error(401, "Missing or invalid API key.", "invalid_api_key")
 
         decision = await request.app.state.limiter.take(client)
         if not decision.allowed:
+            metrics.rate_limited.labels(client).inc()
+            metrics.requests.labels(client, "rate_limited").inc()
             return _error(
                 429, "Rate limit reached for this key.", "rate_limit_exceeded",
                 headers={"retry-after": str(decision.retry_after)},
@@ -84,8 +97,10 @@ def create_app(
         try:
             body = await request.json()
         except ValueError:
+            metrics.requests.labels(client, "bad_request").inc()
             return _error(400, "Request body must be JSON.", "invalid_request_error")
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
+            metrics.requests.labels(client, "bad_request").inc()
             return _error(400, "`messages` must be a non-empty list.", "invalid_request_error")
 
         route = settings.route_for(body.get("model"))
@@ -99,6 +114,7 @@ def create_app(
             else:
                 result = await router.complete(route, body, client)
         except AllProvidersFailed as e:
+            metrics.requests.labels(client, "all_failed").inc()
             all_rate_limited = all(a.outcome in ("429", "skipped: breaker open") for a in e.attempts)
             return _error(
                 503, "Every provider failed or is cooling down.", "all_providers_failed",
@@ -106,6 +122,7 @@ def create_app(
                 attempts=[a.__dict__ for a in e.attempts],
             )
 
+        metrics.requests.labels(client, "ok" if result.status == 200 else "bad_request").inc()
         headers = {
             "x-gateway-provider": result.provider or "",
             "x-gateway-attempts": ",".join(f"{a.provider}={a.outcome}" for a in result.attempts),
@@ -118,6 +135,27 @@ def create_app(
     @app.get("/v1/models")
     async def models():
         return {"object": "list", "data": [{"id": name, "object": "model", "owned_by": "gateway"} for name in settings.routes]}
+
+    def metrics_allowed(request: Request) -> bool:
+        # Optional protection for a public deployment: METRICS_TOKEN=... requires that bearer token.
+        token = os.environ.get("METRICS_TOKEN")
+        return not token or secrets.compare_digest(request.headers.get("authorization", ""), f"Bearer {token}")
+
+    @app.get("/metrics")
+    async def prometheus_metrics(request: Request):
+        if not metrics_allowed(request):
+            return _error(401, "Metrics need the METRICS_TOKEN bearer token.", "invalid_api_key")
+        return Response(metrics.render(), media_type="text/plain; version=0.0.4; charset=utf-8")
+
+    @app.get("/stats")
+    async def stats(request: Request):
+        if not metrics_allowed(request):
+            return _error(401, "Stats need the METRICS_TOKEN bearer token.", "invalid_api_key")
+        return summarize(metrics)
+
+    @app.get("/dashboard")
+    async def dashboard():
+        return FileResponse(Path(__file__).parent / "static" / "dashboard.html")
 
     @app.get("/healthz")
     async def health():

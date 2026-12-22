@@ -1,0 +1,88 @@
+{
+  "failure_sweep": [
+    {
+      "fail_rate": 0.1,
+      "providers": 2,
+      "requests": 1000,
+      "direct_success": 0.911,
+      "gateway_success": 0.993,
+      "answered_by_fallback": 0.082
+    },
+    {
+      "fail_rate": 0.1,
+      "providers": 3,
+      "requests": 1000,
+      "direct_success": 0.911,
+      "gateway_success": 0.999,
+      "answered_by_fallback": 0.088
+    },
+    {
+      "fail_rate": 0.25,
+      "providers": 2,
+      "requests": 1000,
+      "direct_success": 0.767,
+      "gateway_success": 0.941,
+      "answered_by_fallback": 0.199
+    },
+    {
+      "fail_rate": 0.25,
+      "providers": 3,
+      "requests": 1000,
+      "direct_success": 0.767,
+      "gateway_success": 0.983,
+      "answered_by_fallback": 0.306
+    },
+    {
+      "fail_rate": 0.5,
+      "providers": 2,
+      "requests": 1000,
+      "direct_success": 0.525,
+      "gateway_success": 0.758,
+      "answered_by_fallback": 0.266
+    },
+    {
+      "fail_rate": 0.5,
+      "providers": 3,
+      "requests": 1000,
+      "direct_success": 0.525,
+      "gateway_success": 0.882,
+      "answered_by_fallback": 0.433
+    }
+  ],
+  "slow_provider": [
+    {
+      "setting": "breaker on (opens after 3)",
+      "requests": 60,
+      "paid_the_timeout": 3,
+      "p50_ms": 3,
+      "p95_ms": 5,
+      "total_s": 3.2
+    },
+    {
+      "setting": "breaker off",
+      "requests": 60,
+      "paid_the_timeout": 60,
+      "p50_ms": 1008,
+      "p95_ms": 1010,
+      "total_s": 60.5
+    }
+  ],
+  "overhead": {
+    "requests": 2000,
+    "direct_p50_ms": 1.52,
+    "direct_p95_ms": 1.82,
+    "gateway_p50_ms": 3.6,
+    "gateway_p95_ms": 4.63,
+    "added_p50_ms": 2.08,
+    "added_p95_ms": 2.81,
+    "mean_added_ms": 2.13
+  },
+  "rate_limit": {
+    "burst": 100,
+    "bucket": 30,
+    "refill_per_s": 0.5,
+    "allowed": 30,
+    "refused_429": 70,
+    "all_refused_have_retry_after": true
+  }
+}

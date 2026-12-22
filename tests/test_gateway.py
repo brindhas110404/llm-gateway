@@ -212,3 +212,96 @@ def test_healthz_reports_breakers(make_client, fakes):
         h = c.get("/healthz").json()
     assert h["ok"] and h["routes"]["default"] == ["alpha", "beta", "gamma"]
     assert h["breakers"]["alpha"] == "closed"  # one failure is below the threshold of 3
+
+
+# ---------- metrics ----------
+
+def _metric(text: str, line_start: str) -> float:
+    for line in text.splitlines():
+        if line.startswith(line_start):
+            return float(line.rsplit(" ", 1)[1])
+    return 0.0
+
+
+def test_metrics_count_attempts_fallbacks_tokens_and_rate_limits(make_client, fakes):
+    from app.ratelimit import MemoryRateLimiter
+
+    fakes.set("alpha", 503, "ok")
+    limiter = MemoryRateLimiter(capacity=2, refill_per_sec=0.001)
+    with make_client(limiter=limiter) as c:
+        c.post("/v1/chat/completions", json=MSG, headers=AUTH)  # alpha 503 -> beta ok
+        c.post("/v1/chat/completions", json=MSG, headers=AUTH)  # alpha ok
+        c.post("/v1/chat/completions", json=MSG, headers=AUTH)  # bucket empty -> 429
+        m = c.get("/metrics").text
+    assert _metric(m, 'gateway_provider_attempts_total{outcome="503",provider="alpha"}') == 1
+    assert _metric(m, 'gateway_provider_attempts_total{outcome="ok",provider="beta"}') == 1
+    assert _metric(m, 'gateway_provider_attempts_total{outcome="ok",provider="alpha"}') == 1
+    assert _metric(m, 'gateway_fallbacks_total{route="default"}') == 1
+    assert _metric(m, 'gateway_requests_total{client="smartai",result="ok"}') == 2
+    assert _metric(m, 'gateway_requests_total{client="smartai",result="rate_limited"}') == 1
+    assert _metric(m, 'gateway_tokens_total{kind="completion",provider="alpha"}') == 3
+    assert _metric(m, 'gateway_provider_latency_seconds_count{provider="beta",stream="false"}') == 1
+
+
+def test_metrics_breaker_gauge_and_skips(make_client, fakes):
+    fakes.set("alpha", 503)
+    with make_client() as c:
+        for _ in range(4):
+            c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        m = c.get("/metrics").text
+    assert _metric(m, 'gateway_breaker_state{provider="alpha"}') == 2  # open
+    assert _metric(m, 'gateway_provider_attempts_total{outcome="skipped",provider="alpha"}') == 1
+
+
+def test_metrics_token_protects_endpoint(make_client, monkeypatch):
+    monkeypatch.setenv("METRICS_TOKEN", "m-secret")
+    with make_client() as c:
+        assert c.get("/metrics").status_code == 401
+        assert c.get("/metrics", headers={"authorization": "Bearer m-secret"}).status_code == 200
+
+
+def test_stream_usage_requested_only_when_enabled(fakes, make_client):
+    from dataclasses import replace
+
+    from app.config import Route
+
+    from .conftest import provider
+
+    s = make_settings()
+    s.routes["usage"] = Route("usage", (replace(provider("alpha"), stream_usage=True),))
+    with make_client(settings=s) as c:
+        c.post("/v1/chat/completions", json={**MSG, "stream": True, "model": "usage"}, headers=AUTH)
+        c.post("/v1/chat/completions", json={**MSG, "stream": True, "model": "solo"}, headers=AUTH)
+        m = c.get("/metrics").text
+    assert fakes.calls[0][1]["stream_options"] == {"include_usage": True}
+    assert "stream_options" not in fakes.calls[1][1]
+    # the fake's last chunk carries usage, so streamed tokens are counted
+    assert _metric(m, 'gateway_tokens_total{kind="completion",provider="alpha"}') == 2
+
+
+def test_stats_and_dashboard(make_client, fakes):
+    fakes.set("alpha", 503, "ok")
+    with make_client() as c:
+        c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        s = c.get("/stats").json()
+        page = c.get("/dashboard")
+    assert s["requests"]["ok"] == 1 and s["fallbacks"] == 1
+    assert s["providers"]["alpha"]["attempts"] == {"503": 1}
+    assert s["providers"]["beta"]["attempts"] == {"ok": 1} and s["providers"]["beta"]["tokens"] == 8
+    assert page.status_code == 200 and "LLM Gateway" in page.text
+
+
+def test_all_breakers_open_still_tries_providers_as_last_resort(make_client, fakes):
+    """Regression: found by the benchmark. With every breaker open, the gateway used to refuse
+    all requests for the whole cool-down without calling anyone."""
+    breaker = CircuitBreaker(failures=1, cooldown=30)
+    for n in ("alpha", "beta", "gamma"):
+        fakes.set(n, 503, "ok")  # fails once, then recovers
+    with make_client(breaker=breaker) as c:
+        first = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+        assert first.status_code == 503
+        assert all(breaker.state(n) == "open" for n in ("alpha", "beta", "gamma"))
+        second = c.post("/v1/chat/completions", json=MSG, headers=AUTH)
+    assert second.status_code == 200 and second.headers["x-gateway-provider"] == "alpha"
+    assert second.headers["x-gateway-attempts"].startswith("alpha=skipped: breaker open,beta=skipped")
+    assert breaker.state("alpha") == "closed"  # the last-resort success closed it

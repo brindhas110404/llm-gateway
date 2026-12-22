@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Gateway · live</title>
+<style>
+  :root { --ink:#1f2328; --quiet:#59636e; --line:#d1d9e0; --bg:#f6f8fa; --card:#fff;
+          --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink:#e6edf3; --quiet:#9198a1; --line:#3d444d; --bg:#0d1117; --card:#151b23;
+            --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--quiet); margin: 0 0 24px; }
+  .cards { display:grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap:12px; margin-bottom: 24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card .label { color:var(--quiet); font-size:13px; }
+  .card .value { font-size:28px; font-weight:600; font-variant-numeric: tabular-nums; margin-top:4px; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  th, td { text-align:left; padding:10px 14px; border-bottom:1px solid var(--line); font-variant-numeric: tabular-nums; }
+  th { color:var(--quiet); font-weight:600; font-size:13px; }
+  tr:last-child td { border-bottom:none; }
+  td.num, th.num { text-align:right; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; border:1px solid currentColor; }
+  .closed { color:var(--ok); } .half-open { color:var(--warn); } .open { color:var(--bad); }
+  .muted { color:var(--quiet); }
+  .err { color:var(--bad); margin-top:16px; }
+  footer { color:var(--quiet); font-size:12px; margin-top:16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>LLM Gateway</h1>
+  <p class="sub">Live counts since the gateway started. Refreshes every 3 seconds.</p>
+
+  <div class="cards">
+    <div class="card"><div class="label">Requests answered</div><div class="value" id="ok">–</div></div>
+    <div class="card"><div class="label">Answered by a backup</div><div class="value" id="fallbacks">–</div></div>
+    <div class="card"><div class="label">Rate-limited</div><div class="value" id="limited">–</div></div>
+    <div class="card"><div class="label">Every provider failed</div><div class="value" id="failed">–</div></div>
+  </div>
+
+  <table>
+    <thead><tr>
+      <th>Provider</th><th>Breaker</th>
+      <th class="num">Answered</th><th class="num">Failed</th><th class="num">Skipped</th>
+      <th class="num">Avg latency</th><th class="num">Tokens</th><th class="num">Est. cost</th>
+    </tr></thead>
+    <tbody id="rows"><tr><td colspan="8" class="muted">No traffic yet.</td></tr></tbody>
+  </table>
+  <div class="err" id="err" hidden></div>
+  <footer>Raw numbers for Prometheus are at <code>/metrics</code>.</footer>
+</main>
+<script>
+  const token = new URLSearchParams(location.search).get("token");
+  const fmt = n => Math.round(n).toLocaleString();
+  const el = id => document.getElementById(id);
+
+  function row(name, p) {
+    const a = p.attempts || {};
+    const ok = a.ok || 0, skipped = a.skipped || 0;
+    const failed = Object.entries(a).filter(([k]) => k !== "ok" && k !== "skipped").reduce((s, [, v]) => s + v, 0);
+    const tr = document.createElement("tr");
+    const cells = [
+      name, null, fmt(ok), fmt(failed), fmt(skipped),
+      p.avg_latency_ms == null ? "–" : p.avg_latency_ms.toLocaleString() + " ms",
+      fmt(p.tokens), "$" + p.cost_usd.toFixed(p.cost_usd < 0.01 ? 6 : 2),
+    ];
+    cells.forEach((text, i) => {
+      const td = document.createElement("td");
+      if (i === 1) {
+        const b = document.createElement("span");
+        b.className = "badge " + p.breaker;
+        b.textContent = p.breaker;
+        td.appendChild(b);
+      } else {
+        td.textContent = text;
+      }
+      if (i >= 2) td.className = "num";
+      tr.appendChild(td);
+    });
+    return tr;
+  }
+
+  async function refresh() {
+    try {
+      const r = await fetch("stats", { headers: token ? { authorization: "Bearer " + token } : {} });
+      if (!r.ok) throw new Error(r.status === 401 ? "Add ?token=<METRICS_TOKEN> to this page's address." : "HTTP " + r.status);
+      const s = await r.json();
+      el("ok").textContent = fmt(s.requests.ok || 0);
+      el("fallbacks").textContent = fmt(s.fallbacks);
+      el("limited").textContent = fmt(s.rate_limited);
+      el("failed").textContent = fmt(s.requests.all_failed || 0);
+      const names = Object.keys(s.providers);
+      const body = el("rows");
+      body.replaceChildren(...(names.length ? names.map(n => row(n, s.providers[n])) : [body.firstElementChild]));
+      el("err").hidden = true;
+    } catch (e) {
+      el("err").textContent = "Could not load stats: " + e.message;
+      el("err").hidden = false;
+    }
+  }
+  refresh();
+  setInterval(refresh, 3000);
+</script>
+</body>
+</html>

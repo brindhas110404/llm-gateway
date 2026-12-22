@@ -4,7 +4,7 @@ One OpenAI-compatible endpoint in front of several AI providers. When a provider
 
 Apps that call AI models directly break when their one provider has a bad minute, and they have no single place to cap usage or see what each request costs. This gateway handles all of that in one place. My SmartAI app is its first user.
 
-> Status: stages 1 and 2 of 4 are done. The proxy, fallback, circuit breaker, rate limiting and streaming are built and tested. Metrics, measured results and a deployed version come next (see Roadmap).
+> Status: stages 1 to 3 of 4 are done: proxy, fallback, circuit breaker, rate limiting, streaming, metrics, a live dashboard and measured results. Deploying it and moving SmartAI onto it come next (see Roadmap).
 
 ## What it does
 
@@ -18,6 +18,7 @@ Apps that call AI models directly break when their one provider has a bad minute
 | **Streaming** | Server-sent events pass straight through. The gateway can switch providers until the first byte is sent; after that, a failure ends the stream with an error event instead of mixing two answers. |
 | **Usage log** | One JSON line per request: client, provider, model, latency, tokens, estimated cost, number of fallbacks. |
 | **Visibility** | Every response says which provider answered (`x-gateway-provider`) and what was tried first (`x-gateway-attempts`). `GET /healthz` shows each provider's breaker state. |
+| **Metrics and dashboard** | `GET /metrics` serves Prometheus counters and latency histograms; `GET /dashboard` is a live page of the same numbers, with no extra setup. |
 
 ## How a request flows
 
@@ -28,10 +29,11 @@ App (OpenAI SDK)
 1. Check the client key ──────────── wrong or missing → 401
 2. Take a token from the key's bucket ─ empty → 429 + Retry-After  (Redis)
 3. For each provider in the route:
-      breaker open?        → skip
+      breaker open?        → skip for now
       200                  → return it (or stream it)
       400 / 413 / 422      → return it, no retry
       429, 5xx, timeout    → count a failure, try the next one
+   all tried and failed → try the skipped ones as a last resort
    none left → 503 with the list of attempts
 ```
 
@@ -58,6 +60,61 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
+## Results
+
+Measured with `python -m bench.run` on 2026-12-21. Every number comes from real HTTP requests through a running gateway. The providers are fakes on the same machine, so failures can be set exactly and repeated without spending quota. Raw output: [`bench/results.json`](bench/results.json).
+
+![Requests answered when providers fail at random: one provider direct vs the gateway with 2 or 3 providers](docs/fallback-success.svg)
+
+**Fallback under random failures** (1,000 requests per cell; each provider fails independently at the rate shown):
+
+| Each provider fails | One provider, direct | Gateway, 2 providers | Gateway, 3 providers |
+| --- | --- | --- | --- |
+| 10% | 91.1% | 99.3% | 99.9% |
+| 25% | 76.7% | 94.1% | 98.3% |
+| 50% | 52.5% | 75.8% | 88.2% |
+
+The gateway's numbers sit close to what independent failures predict: a request fails only if every provider fails, so with failure rate *p* success is 1 − *p*² for 2 providers and 1 − *p*³ for 3 (93.8% and 98.4% at 25%).
+
+**A provider that hangs** (60 requests; the first provider stalls 2 s against a 1 s timeout, the second is healthy):
+
+| Circuit breaker | Requests that waited for the timeout | p50 latency | p95 latency | Total time |
+| --- | --- | --- | --- | --- |
+| On (opens after 3 failures) | 3 of 60 | 3 ms | 5 ms | 3.2 s |
+| Off | 60 of 60 | 1008 ms | 1010 ms | 60.5 s |
+
+**Overhead** (2,000 requests; the fake provider answers instantly, so this is the gateway's own cost): the gateway adds **2.08 ms at p50 and 2.81 ms at p95** (1.52 → 3.6 ms). Real model calls take hundreds of milliseconds or more, so this is small next to them. Measured on a Linux cloud machine with everything on localhost; a network hop to a hosted gateway adds its own time.
+
+**Rate limit:** a burst of 100 requests against a bucket of 30 let **30** through and refused **70** with 429, every one with a `Retry-After` header.
+
+### What the benchmark caught
+
+The first run showed the gateway doing **worse** than no gateway: at a 25% failure rate it answered 32.9% of requests, against 76.7% for a single provider called directly ([`bench/results_before_fix.json`](bench/results_before_fix.json)). With random failures, three in a row eventually happen on every provider, so every breaker opened, and the gateway then refused all requests for the 30-second cool-down without calling anyone.
+
+The fix: an open breaker moves traffic to other providers first, but when every provider has failed or been skipped, the skipped ones are still tried as a last resort. An open breaker now never refuses a request that some provider might answer. The same run afterwards gave 94.1%, and a regression test (`test_all_breakers_open_still_tries_providers_as_last_resort`) keeps it fixed.
+
+## Dashboard
+
+Open `http://localhost:8000/dashboard` while the gateway runs. It refreshes every 3 seconds from `GET /stats`.
+
+![Dashboard showing requests answered, answered by a backup, rate-limited, and a per-provider table with breaker state, latency, tokens and cost](docs/dashboard.png)
+
+*Demo traffic from fake providers: the first provider fails 30% of the time, so its breaker has opened and traffic has moved to the second.*
+
+For Prometheus or Grafana, scrape `GET /metrics`:
+
+| Metric | What it counts |
+| --- | --- |
+| `gateway_requests_total{client, result}` | Client requests by result: ok, rate_limited, all_failed, bad_request, unauthorized |
+| `gateway_provider_attempts_total{provider, outcome}` | Calls to each provider: ok, 429, 503, timeout, skipped, ... |
+| `gateway_fallbacks_total{route}` | Requests answered by a provider other than the first |
+| `gateway_provider_latency_seconds{provider, stream}` | Latency histogram per provider |
+| `gateway_tokens_total{provider, kind}`, `gateway_cost_usd_total{provider}` | Tokens and estimated cost |
+| `gateway_rate_limited_total{client}` | Requests refused by the rate limit |
+| `gateway_breaker_state{provider}` | 0 closed, 1 half-open, 2 open |
+
+On a public deployment, set `METRICS_TOKEN`: `/metrics` and `/stats` then need that bearer token, and the dashboard reads it from `?token=...` in its address.
+
 ## Configuration
 
 Providers and routes live in `providers.yaml`; keys come only from environment variables.
@@ -65,6 +122,7 @@ Providers and routes live in `providers.yaml`; keys come only from environment v
 - **providers**: name, OpenAI-compatible `base_url`, the provider's `model` name, and the env var holding its key. A provider whose key is not set is left out at startup.
 - **routes**: named fallback orders. The default route is Gemini Flash-Lite → Gemini Flash → Groq (→ Ollama when `GATEWAY_INCLUDE_LOCAL=1`).
 - **limits**: bucket size and refill rate, timeouts, breaker threshold and cool-down.
+- **stream_usage** (per provider, off by default): asks the provider to report token counts at the end of a stream (`stream_options.include_usage`), so streamed requests are costed too. Turn it on only for providers confirmed to accept it.
 
 Model names change often. Check each provider's current model list before deploying.
 
@@ -74,7 +132,9 @@ Model names change often. Check each provider's current model list before deploy
 pytest
 ```
 
-28 tests run against fake providers, so every failure can be repeated without spending quota: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing and re-opening, streaming (including a stream that breaks mid-answer), auth, and the token bucket in memory and in Redis.
+34 tests run against fake providers, so every failure can be repeated without spending quota: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, and the metrics.
+
+The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 
 ## Design decisions
 
@@ -82,13 +142,15 @@ pytest
 - **Rate limits in Redis, breakers in memory.** Limits must be shared: in-memory counters reset on restart and are wrong with two copies. A breaker that learns per copy costs at most three extra failed requests per copy, which is not worth a network round trip on every request.
 - **Fall back only on provider failures.** A bad request would fail on every provider and waste quota on each one.
 - **Never switch mid-stream.** Splicing the end of one model's answer onto another's start would produce text no model wrote.
+- **An open breaker reorders, it never refuses.** Skipped providers are still tried when everything else has failed (see "What the benchmark caught").
 
 ## Roadmap
 
 1. ~~Core proxy with streaming and config-driven providers~~
 2. ~~Reliability: fallback, timeouts, circuit breaker, Redis token bucket~~
-3. Observability and measurement: OpenTelemetry, Prometheus, a Grafana dashboard, and measured results (success rate during simulated outages, latency the gateway adds, rate-limit behaviour under load)
+3. ~~Metrics, a live dashboard, and measured results~~
 4. Deploy (Render + Upstash Redis) and move SmartAI onto it
+5. Later: OpenTelemetry traces and a Grafana dashboard (Docker Compose)
 
 ## License
 
