@@ -35,7 +35,7 @@
 <body>
 <main>
   <h1>LLM Gateway</h1>
-  <p class="sub">Live counts since the gateway started. Refreshes every 3 seconds.</p>
+  <p class="sub">Live counts since the gateway last started (they reset when it restarts or wakes from sleep). Refreshes every 3 seconds.</p>
 
   <div class="cards">
     <div class="card"><div class="label">Requests answered</div><div class="value" id="ok">–</div></div>
@@ -86,6 +86,14 @@
     return tr;
   }
 
+  // Shown when there is no traffic, including after the gateway restarts and its counts reset.
+  function emptyRow() {
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.colSpan = 8; td.className = "muted"; td.textContent = "No traffic yet.";
+    tr.appendChild(td);
+    return tr;
+  }
+
   async function refresh() {
     try {
       const r = await fetch("stats", { headers: token ? { authorization: "Bearer " + token } : {} });
@@ -97,7 +105,7 @@
       el("failed").textContent = fmt(s.requests.all_failed || 0);
       const names = Object.keys(s.providers);
       const body = el("rows");
-      body.replaceChildren(...(names.length ? names.map(n => row(n, s.providers[n])) : [body.firstElementChild]));
+      body.replaceChildren(...(names.length ? names.map(n => row(n, s.providers[n])) : [emptyRow()]));
       el("err").hidden = true;
     } catch (e) {
       el("err").textContent = "Could not load stats: " + e.message;
