@@ -156,7 +156,10 @@ def create_app(
 
     @app.get("/stats")
     async def stats(request: Request):
-        if not metrics_allowed(request):
+        # PUBLIC_DASHBOARD=1 makes the dashboard's numbers readable by anyone (read-only:
+        # counts, latency, tokens). /metrics stays behind METRICS_TOKEN either way.
+        public = os.environ.get("PUBLIC_DASHBOARD") == "1"
+        if not public and not metrics_allowed(request):
             return _error(401, "Stats need the METRICS_TOKEN bearer token.", "invalid_api_key")
         return summarize(metrics)
 

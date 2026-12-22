@@ -25,6 +25,8 @@ providers:
 routes:
   default: [gemini-flash-lite, gemini-flash, groq-gpt-oss, ollama-local]
   fast: [groq-gpt-oss, gemini-flash-lite]
+  # Images: only models that can read them (Groq's gpt-oss is text-only).
+  vision: [gemini-flash-lite, gemini-flash]
 default_route: default
 
 limits:

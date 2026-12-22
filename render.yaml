@@ -19,6 +19,9 @@ services:
       # Upstash Redis URL (rediss://...), so rate limits survive restarts
       - key: REDIS_URL
         sync: false
-      # Protects /metrics, /stats and the dashboard (open it with ?token=...)
+      # Protects /metrics (and /stats unless PUBLIC_DASHBOARD is 1)
       - key: METRICS_TOKEN
         generateValue: true
+      # 1 = anyone can view /dashboard (read-only numbers); sending requests still needs a key
+      - key: PUBLIC_DASHBOARD
+        value: "1"

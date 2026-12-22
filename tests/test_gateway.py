@@ -322,3 +322,11 @@ def test_rate_limiter_failure_fails_open(make_client, fakes):
     assert r.status_code == 200 and r.headers["x-gateway-provider"] == "alpha"
     assert _metric(m, "gateway_rate_limiter_errors_total") == 1
     assert h["rate_limiter"] == "BrokenLimiter"
+
+
+def test_public_dashboard_opens_stats_but_not_metrics(make_client, monkeypatch):
+    monkeypatch.setenv("METRICS_TOKEN", "m-secret")
+    monkeypatch.setenv("PUBLIC_DASHBOARD", "1")
+    with make_client() as c:
+        assert c.get("/stats").status_code == 200
+        assert c.get("/metrics").status_code == 401

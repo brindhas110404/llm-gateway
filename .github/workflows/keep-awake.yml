@@ -1,0 +1,19 @@
+# Render's free plan puts the gateway to sleep after 15 minutes without traffic, and the
+# next request waits ~50 s for it to wake. A request every 10 minutes keeps it awake.
+# One always-on free service fits in Render's 750 free hours a month.
+# GitHub pauses scheduled workflows in repos with no commits for 60 days; re-enable it in
+# the Actions tab if that happens.
+name: Keep gateway awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping /healthz
+        run: curl --fail --silent --show-error --max-time 90 https://llm-gateway-z6fa.onrender.com/healthz

@@ -4,7 +4,9 @@ One OpenAI-compatible endpoint in front of several AI providers. When a provider
 
 Apps that call AI models directly break when their one provider has a bad minute, and they have no single place to cap usage or see what each request costs. This gateway handles all of that in one place. My SmartAI app is its first user.
 
-> Status: stages 1 to 3 of 4 are done: proxy, fallback, circuit breaker, rate limiting, streaming, metrics, a live dashboard and measured results. Deploying it and moving SmartAI onto it come next (see Roadmap).
+**Live:** [dashboard](https://llm-gateway-z6fa.onrender.com/dashboard) (read-only) · API at `https://llm-gateway-z6fa.onrender.com/v1` (needs a client key). [SmartAI](https://github.com/brindhas110404/smartai) sends its chat, code, planning and vision calls through it.
+
+> Runs on Render's free plan with Upstash Redis. A GitHub Actions job pings it every 10 minutes so it rarely sleeps; if it has slept, the first request takes up to a minute while it wakes, and SmartAI calls Gemini directly instead of waiting.
 
 ## What it does
 
@@ -114,7 +116,7 @@ For Prometheus or Grafana, scrape `GET /metrics`:
 | `gateway_rate_limiter_errors_total` | Requests let through because the rate-limit store failed |
 | `gateway_breaker_state{provider}` | 0 closed, 1 half-open, 2 open |
 
-On a public deployment, set `METRICS_TOKEN`: `/metrics` and `/stats` then need that bearer token, and the dashboard reads it from `?token=...` in its address.
+On a public deployment, set `METRICS_TOKEN`: `/metrics` and `/stats` then need that bearer token, and the dashboard reads it from `?token=...` in its address. `PUBLIC_DASHBOARD=1` opens `/stats` (and so the dashboard) to anyone, read-only, while `/metrics` stays protected.
 
 ### Try an outage
 
@@ -131,7 +133,7 @@ Send a few requests and watch `/dashboard`: Flash-Lite fails, its breaker opens 
 Providers and routes live in `providers.yaml`; keys come only from environment variables.
 
 - **providers**: name, OpenAI-compatible `base_url`, the provider's `model` name, and the env var holding its key. A provider whose key is not set is left out at startup.
-- **routes**: named fallback orders. The default route is Gemini Flash-Lite → Gemini Flash → Groq (→ Ollama when `GATEWAY_INCLUDE_LOCAL=1`).
+- **routes**: named fallback orders. The default route is Gemini Flash-Lite → Gemini Flash → Groq (→ Ollama when `GATEWAY_INCLUDE_LOCAL=1`); `vision` uses only the Gemini models, since Groq's gpt-oss is text-only.
 - **limits**: bucket size and refill rate, timeouts, breaker threshold and cool-down.
 - **stream_usage** (per provider, off by default): asks the provider to report token counts at the end of a stream (`stream_options.include_usage`), so streamed requests are costed too. Turn it on only for providers confirmed to accept it.
 
@@ -143,7 +145,7 @@ Model names change often. Check each provider's current model list before deploy
 pytest
 ```
 
-35 tests run against fake providers, so every failure can be repeated without spending quota: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, failing open when the store is down, and the metrics.
+36 tests run against fake providers, so every failure can be repeated without spending quota: fallback on each kind of failure, no retry on bad requests, the breaker opening, probing, re-opening and its last-resort rule, streaming (including a stream that breaks mid-answer), auth, the token bucket in memory and in Redis, failing open when the store is down, and the metrics.
 
 The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 
@@ -161,7 +163,7 @@ The benchmark in `bench/run.py` takes about two minutes: `python -m bench.run`.
 1. ~~Core proxy with streaming and config-driven providers~~
 2. ~~Reliability: fallback, timeouts, circuit breaker, Redis token bucket~~
 3. ~~Metrics, a live dashboard, and measured results~~
-4. Deploy (Render + Upstash Redis) and move SmartAI onto it
+4. ~~Deploy (Render + Upstash Redis) and move SmartAI onto it~~
 5. Later: OpenTelemetry traces and a Grafana dashboard (Docker Compose)
 
 ## License
