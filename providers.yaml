@@ -33,8 +33,9 @@ routes:
 default_route: default
 
 # Response cache: an exact repeat of a non-streaming request on these routes is answered
-# from Redis for this many seconds, with no provider call. Only the planner route: the same
-# prompt should get the same plan, while chat answers should stay fresh.
+# from Redis for this many seconds, with no provider call. Only the fast route, chosen for
+# SmartAI's planner (the same prompt should get the same plan). Clients whose answers must stay
+# fresh, like SmartAI's agent, send "Cache-Control: no-cache" to skip it.
 cache:
   fast: 3600
 
